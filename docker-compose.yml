@@ -1,0 +1,161 @@
+# ============================================================
+# Privacy Compliance & Risk Assessment Platform
+# Docker Compose — Local Development
+# ============================================================
+#
+# Usage:
+#   docker compose up -d          # start all services in background
+#   docker compose down           # stop and remove containers
+#   docker compose down -v        # also remove named volumes (resets DB)
+#   docker compose logs -f app    # tail Flask app logs
+#
+# First-time setup after containers are running:
+#   docker compose exec app flask db upgrade
+#   docker compose exec app flask seed-db
+# ============================================================
+
+name: pcarp
+
+services:
+
+  # ----------------------------------------------------------
+  # MySQL 8.0 — primary relational database
+  # ----------------------------------------------------------
+  db:
+    image: mysql:8.0
+    container_name: pcarp_db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-pcarp_root_password}
+      MYSQL_DATABASE: ${DB_NAME:-pcarp_db}
+      MYSQL_USER: ${DB_USER:-pcarp_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-pcarp_password}
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      # Optional: place custom my.cnf files here
+      - ./docker/mysql/conf.d:/etc/mysql/conf.d:ro
+    networks:
+      - pcarp_network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mysqladmin",
+          "ping",
+          "--host=127.0.0.1",
+          "--user=${DB_USER:-pcarp_user}",
+          "--password=${DB_PASSWORD:-pcarp_password}"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --default-authentication-plugin=mysql_native_password
+      --innodb-buffer-pool-size=256M
+      --max-allowed-packet=64M
+      --slow-query-log=ON
+      --long-query-time=2
+
+  # ----------------------------------------------------------
+  # Redis — caching, JWT blocklist, Celery broker/backend
+  # ----------------------------------------------------------
+  redis:
+    image: redis:latest
+    container_name: pcarp_redis
+    restart: unless-stopped
+    # Require password and persist data with AOF
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:-redis_password}
+      --appendonly yes
+      --appendfilename appendonly.aof
+      --save 60 1
+      --loglevel notice
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - pcarp_network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "redis-cli",
+          "-a",
+          "${REDIS_PASSWORD:-redis_password}",
+          "ping"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ----------------------------------------------------------
+  # Flask Application — development server (hot-reload)
+  # ----------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: development
+    container_name: pcarp_app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Override connection hosts to point at Docker service names
+      FLASK_ENV: development
+      FLASK_DEBUG: "1"
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:-pcarp_db}
+      DB_USER: ${DB_USER:-pcarp_user}
+      DB_PASSWORD: ${DB_PASSWORD:-pcarp_password}
+      DATABASE_URL: "mysql+pymysql://${DB_USER:-pcarp_user}:${DB_PASSWORD:-pcarp_password}@db:3306/${DB_NAME:-pcarp_db}"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_password}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-redis_password}@redis:6379/0"
+      CELERY_BROKER_URL: "redis://:${REDIS_PASSWORD:-redis_password}@redis:6379/1"
+      CELERY_RESULT_BACKEND: "redis://:${REDIS_PASSWORD:-redis_password}@redis:6379/2"
+      RATELIMIT_STORAGE_URL: "redis://:${REDIS_PASSWORD:-redis_password}@redis:6379/3"
+    ports:
+      - "${APP_PORT:-5000}:5000"
+    volumes:
+      # Mount source code for live-reload without rebuilding
+      - ./backend:/app/backend:delegated
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pcarp_network
+    working_dir: /app
+    command: >
+      python backend/run.py
+
+# ----------------------------------------------------------
+# Named volumes  (persist data across container restarts)
+# ----------------------------------------------------------
+volumes:
+  mysql_data:
+    driver: local
+    name: pcarp_mysql_data
+  redis_data:
+    driver: local
+    name: pcarp_redis_data
+
+# ----------------------------------------------------------
+# Networks
+# ----------------------------------------------------------
+networks:
+  pcarp_network:
+    driver: bridge
+    name: pcarp_network
